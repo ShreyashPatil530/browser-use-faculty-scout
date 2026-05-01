@@ -1,19 +1,19 @@
 """
 Browser agent logic using browser-use.
 
-Token-efficient architecture:
-  - Agent does: navigate → extract → done(JSON)  (~3 steps, ~8K tokens)
-  - Python parses the JSON from done() and saves records directly
-  - No per-record LLM calls (old approach burned 100K+ tokens per university)
+Architecture:
+  - Agent: navigate → extract(links=True) → done("DONE")   (~3 steps)
+  - Python reads from action_results[last substantial content].
+    This avoids LLM output-token truncation (done() only carries "DONE").
+  - Parser handles both multi-line block format and single-line format.
 """
 import asyncio
 import json
-import logging
 import re
 import time
 from pathlib import Path
 
-from browser_use import Agent, BrowserProfile, BrowserSession, Controller
+from browser_use import Agent, BrowserProfile, BrowserSession
 
 from config import (
     CAPTURE_SCREENSHOTS,
@@ -25,22 +25,9 @@ from models import FacultyData
 from validator import is_duplicate, validate_faculty
 from utils import logger, random_delay
 
-# Wait when Groq TPD limit is hit (rolling ~32-min window).
-_RATE_LIMIT_WAIT_SEC = 35 * 60
-# If agent finishes in <90s with 0 records, treat as rate-limit hit.
-_FAST_FAIL_THRESHOLD_SEC = 90
-
 
 class FacultyExtractor:
-    """
-    Extracts faculty data from one university in ~3 agent steps.
-
-    Strategy:
-      1. Agent navigates to faculty list page.
-      2. Agent extracts all names/titles with the `extract` action.
-      3. Agent returns ALL data as a JSON array inside done().
-      4. Python parses the JSON — no LLM calls per record.
-    """
+    """Extracts faculty data from one university in ~3 agent steps."""
 
     def __init__(self, university: dict, llm) -> None:
         self.university = university
@@ -48,82 +35,241 @@ class FacultyExtractor:
         self.collected_data: list[FacultyData] = []
 
     # ------------------------------------------------------------------
-    # Task prompt — agent returns JSON, does NOT call save one-by-one
+    # Task prompt
     # ------------------------------------------------------------------
 
     def _build_task_prompt(self) -> str:
         uni = self.university
         return f"""
-You are a data extraction agent. Your ONLY job is to extract faculty names and titles.
+You are a data extraction agent. Extract faculty information from one web page.
 
+STEPS — follow exactly, nothing more:
 1. Navigate to: {uni['url']}
-2. Wait 2 seconds for the page to load.
-3. Use the extract action with query "faculty names and titles" to get the faculty list.
-4. Call done() with ALL faculty formatted as a JSON array EXACTLY like this:
+2. Use the extract action with:
+   - query = "faculty names, academic titles, research areas, and profile page links"
+   - extract_links = True
+3. Call done() with ONLY the single word: DONE
 
-[
-  {{"name": "Full Name", "title": "Their Academic Title"}},
-  {{"name": "Second Person", "title": "Their Title"}},
-  ...
-]
-
-RULES:
-- Include EVERY faculty member from the extracted list — do not truncate.
-- Output ONLY the JSON array in done(), no other text before or after.
-- If the page has more faculty below (pagination/load more), scroll down and extract again before calling done().
-- Do this in as few steps as possible.
+STRICT RULES:
+- done() must contain ONLY the word DONE — no JSON, no list, no explanation.
+- Do NOT scroll. Do NOT run extract more than once.
+- If the page shows 404 or has no faculty names, still call done() with DONE.
 """
 
     # ------------------------------------------------------------------
-    # Parse the agent's done() output
+    # Read extract-action content (NOT done() — avoids LLM truncation)
     # ------------------------------------------------------------------
 
-    def _get_final_answer(self, result) -> str:
-        """Extract the text from the agent's done() call."""
+    def _get_extract_content(self, result) -> str:
+        """
+        Return the text produced by the extract action.
+        Scans action_results for the LAST entry with > 200 chars and newlines
+        (navigate/scroll produce short single-line messages; extract produces
+        multi-line structured output).
+        Falls back to final_result() if nothing found.
+        """
+        best = ""
         try:
-            text = result.final_result()
-            return text or ""
+            for ar in result.action_results():
+                content = getattr(ar, "extracted_content", "") or ""
+                if getattr(ar, "is_done", False):
+                    continue
+                # Real extract output: long, multi-line
+                if len(content) >= 200 and "\n" in content:
+                    best = content  # keep the last qualifying one
+        except Exception:
+            pass
+
+        if best:
+            return best
+
+        # Fallback: done() text (might just be "DONE")
+        try:
+            return result.final_result() or ""
         except Exception:
             return ""
 
+    # ------------------------------------------------------------------
+    # Parser — handles multi-line blocks AND single-line formats
+    # ------------------------------------------------------------------
+
+    _URL_RE   = re.compile(r"https?://[^\s\)>\"\]]+")
+    _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+    _BOLD_RE  = re.compile(r"\*\*([^*]{3,70})\*\*")
+    _SKIP_WORDS = frozenset(
+        ["office", "department", "institute", "school", "center", "lab",
+         "division", "program", "contact", "section", "committee",
+         "title", "profile", "email", "research", "link", "note"]
+    )
+
     def _parse_faculty_from_text(self, text: str) -> list[dict]:
         """
-        Parse faculty list from agent's final answer.
-        Tries JSON first, falls back to line-by-line parsing.
+        Parses faculty data from the extract action's output.
+
+        Handles two formats:
+          Block (new):
+            - **Sara Achour**
+              - Title: Assistant Professor…
+              - Research Areas: X; Y
+              - Profile: [Link](url)
+
+          Single-line (older):
+            - Sara Achour: Assistant Professor…
+            - Naomi Alterman, Assistant Teaching Professor
         """
         if not text:
             return []
 
-        # Try to find a JSON array anywhere in the text
-        match = re.search(r"\[[\s\S]*?\]", text)
-        if match:
+        # ---- Try JSON array first (backward-compat if agent wrote JSON) ----
+        json_match = re.search(r"\[[\s\S]+\]", text)
+        if json_match:
             try:
-                data = json.loads(match.group())
-                if isinstance(data, list) and data:
-                    logger.info(f"Parsed {len(data)} records from JSON output.")
+                data = json.loads(json_match.group())
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    logger.info(f"Parsed {len(data)} records from JSON.")
                     return data
             except json.JSONDecodeError:
                 pass
 
-        # Fallback: parse "Name - Title" or "Name, Title" lines
-        results = []
-        for line in text.splitlines():
-            line = line.strip().lstrip("-•*0123456789. )")
-            if not line or len(line) < 5:
+        # ---- Strategy 1: multi-line block format (**Bold Name** lines) ----
+        results: list[dict] = []
+        current: dict | None = None
+
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+
+            # Detect a new faculty block: line contains **Name**
+            bold_m = self._BOLD_RE.search(stripped)
+            if bold_m:
+                candidate = bold_m.group(1).strip()
+                if self._is_valid_name(candidate):
+                    if current and current.get("name"):
+                        current.setdefault("title", "Professor")
+                        results.append(current)
+                    current = {"name": candidate}
+                    # Also try to grab URL from same line (e.g. "[**Name**](url)")
+                    url_m = self._URL_RE.search(stripped)
+                    if url_m:
+                        url = url_m.group().rstrip(".,)")
+                        if self._looks_like_profile(url):
+                            current["profile_url"] = url
+                    continue
+
+            if current is None:
                 continue
-            if " - " in line:
-                parts = line.split(" - ", 1)
-                results.append({"name": parts[0].strip(), "title": parts[1].strip()})
-            elif ", " in line and len(line) > 15:
-                parts = line.split(", ", 1)
-                results.append({"name": parts[0].strip(), "title": parts[1].strip()})
+
+            lower = stripped.lower()
+
+            if lower.startswith(("title:", "- title:")):
+                val = re.sub(r"^[-\s]*title:\s*", "", stripped, flags=re.IGNORECASE)
+                val = val.strip().lstrip("* ")
+                if val and "not provided" not in val.lower():
+                    current["title"] = val
+
+            elif "research" in lower and ":" in stripped and "area" in lower:
+                ra_raw = stripped.split(":", 1)[1].strip()
+                areas = [a.strip() for a in re.split(r"[;,]", ra_raw) if a.strip()]
+                if areas:
+                    current["research_areas"] = areas
+
+            elif ("profile" in lower or "link" in lower) and not current.get("profile_url"):
+                url_m = self._URL_RE.search(stripped)
+                if url_m:
+                    current["profile_url"] = url_m.group().rstrip(".,)")
+
+            elif "email" in lower and not current.get("email"):
+                email_m = self._EMAIL_RE.search(stripped)
+                if email_m and "not provided" not in stripped.lower():
+                    current["email"] = email_m.group()
+
+            # Pick up any profile URL on a non-name line
+            elif not current.get("profile_url"):
+                url_m = self._URL_RE.search(stripped)
+                if url_m:
+                    url = url_m.group().rstrip(".,)")
+                    if self._looks_like_profile(url):
+                        current["profile_url"] = url
+
+        # Save the last block
+        if current and current.get("name"):
+            current.setdefault("title", "Professor")
+            results.append(current)
 
         if results:
-            logger.info(f"Parsed {len(results)} records from text fallback.")
+            logger.info(f"Parsed {len(results)} records from multi-line blocks.")
+            return results
+
+        # ---- Strategy 2: single-line fallback ----
+        results = []
+        for raw_line in text.splitlines():
+            raw = raw_line.strip()
+            if not raw or len(raw) < 5:
+                continue
+
+            url_m = self._URL_RE.search(raw)
+            profile_url = url_m.group().rstrip(".,)>\"'") if url_m else ""
+
+            email_m = self._EMAIL_RE.search(raw)
+            email = email_m.group() if email_m else ""
+
+            # Clean line
+            clean = self._URL_RE.sub("", raw)
+            clean = self._EMAIL_RE.sub("", clean)
+            clean = re.sub(r"\[([^\]]+)\]\([^\)]*\)", r"\1", clean)
+            clean = re.sub(r"[\[\]\(\)*]", " ", clean)
+            clean = clean.strip().lstrip("-•#>0123456789. |")
+            clean = re.sub(r"\s{2,}", " ", clean).strip()
+
+            if not clean or len(clean) < 4:
+                continue
+
+            name, title = "", ""
+            if ": " in clean:
+                parts = clean.split(": ", 1)
+                name, title = parts[0].strip(), parts[1].strip()
+            elif " - " in clean:
+                parts = clean.split(" - ", 1)
+                name, title = parts[0].strip(), parts[1].strip()
+            elif ", " in clean and len(clean) > 10:
+                parts = clean.split(", ", 1)
+                name, title = parts[0].strip(), parts[1].strip()
+            else:
+                continue
+
+            if not self._is_valid_name(name):
+                continue
+
+            record: dict = {"name": name, "title": title or "Professor"}
+            if profile_url:
+                record["profile_url"] = profile_url
+            if email:
+                record["email"] = email
+            results.append(record)
+
+        if results:
+            logger.info(f"Parsed {len(results)} records from single-line fallback.")
         return results
 
+    def _is_valid_name(self, name: str) -> bool:
+        if not name or len(name) < 3 or len(name) > 70:
+            return False
+        if not name[0].isupper():
+            return False
+        if any(w in name.lower() for w in self._SKIP_WORDS):
+            return False
+        if re.search(r"[{}\[\]\"'=<>@]", name):
+            return False
+        return True
+
+    @staticmethod
+    def _looks_like_profile(url: str) -> bool:
+        return any(seg in url for seg in ["/people/", "/faculty/", "/person/", "/profile/", "/~"])
+
+    # ------------------------------------------------------------------
+    # Save parsed records → FacultyData
+    # ------------------------------------------------------------------
+
     def _save_parsed_records(self, raw_list: list[dict]) -> int:
-        """Convert raw dicts to FacultyData, validate, and add to collected_data."""
         added = 0
         for item in raw_list:
             name = str(item.get("name", "")).strip()
@@ -132,12 +278,12 @@ RULES:
                 continue
             record = FacultyData(
                 name=name,
-                email="",
+                email=str(item.get("email", "")).strip(),
                 title=title or "Professor",
                 department=self.university["department"],
-                research_areas=[],
+                research_areas=item.get("research_areas", []),
                 university=self.university["name"],
-                profile_url=self.university["url"],
+                profile_url=str(item.get("profile_url", "")).strip(),
             )
             validated = validate_faculty(record)
             if validated and not is_duplicate(validated, self.collected_data):
@@ -153,26 +299,21 @@ RULES:
     # ------------------------------------------------------------------
 
     async def extract(self) -> list[FacultyData]:
-        """
-        Run the browser agent with up to MAX_RETRIES retries.
-        Detects Groq TPD rate-limit (0 records + fast failure) and waits.
-        """
+        """Run the browser agent with up to MAX_RETRIES retries."""
         uni_name = self.university["name"]
 
         for attempt in range(MAX_RETRIES + 1):
             session: BrowserSession | None = None
             try:
-                logger.info(
-                    f"[{uni_name}] Attempt {attempt + 1}/{MAX_RETRIES + 1}"
-                )
+                logger.info(f"[{uni_name}] Attempt {attempt + 1}/{MAX_RETRIES + 1}")
                 await random_delay()
 
                 profile = BrowserProfile(
                     headless=False,
                     disable_security=True,
-                    minimum_wait_page_load_time=3.0,
-                    wait_for_network_idle_page_load_time=6.0,
-                    wait_between_actions=2.0,
+                    minimum_wait_page_load_time=1.5,
+                    wait_for_network_idle_page_load_time=3.0,
+                    wait_between_actions=0.5,
                 )
                 session = BrowserSession(browser_profile=profile)
 
@@ -181,37 +322,26 @@ RULES:
                     llm=self.llm,
                     browser_session=session,
                     use_vision=False,
-                    max_actions_per_step=2,  # navigate + extract in one shot
+                    max_actions_per_step=2,
                 )
 
                 t0 = time.monotonic()
                 result = await agent.run(max_steps=MAX_AGENT_STEPS)
                 elapsed = time.monotonic() - t0
 
-                # Parse the agent's final JSON answer
-                final_text = self._get_final_answer(result)
-                raw_list = self._parse_faculty_from_text(final_text)
-                added = self._save_parsed_records(raw_list)
+                extract_text = self._get_extract_content(result)
+                raw_list = self._parse_faculty_from_text(extract_text)
+                self._save_parsed_records(raw_list)
 
                 if self.collected_data:
                     logger.info(
-                        f"[{uni_name}] Done — {len(self.collected_data)} records "
-                        f"in {elapsed:.0f}s."
+                        f"[{uni_name}] Done — {len(self.collected_data)} records in {elapsed:.0f}s."
                     )
                     if CAPTURE_SCREENSHOTS:
                         await self._save_screenshot(session, uni_name)
-                    break  # success
+                    break
 
-                # 0 records: detect rate-limit vs genuine failure
-                if elapsed < _FAST_FAIL_THRESHOLD_SEC and attempt < MAX_RETRIES:
-                    wait_min = _RATE_LIMIT_WAIT_SEC // 60
-                    logger.warning(
-                        f"[{uni_name}] 0 records in {elapsed:.0f}s — Groq TPD limit "
-                        f"likely hit. Waiting {wait_min} min before retry "
-                        f"({attempt + 1}/{MAX_RETRIES + 1})..."
-                    )
-                    await asyncio.sleep(_RATE_LIMIT_WAIT_SEC)
-                elif attempt < MAX_RETRIES:
+                if attempt < MAX_RETRIES:
                     logger.warning(
                         f"[{uni_name}] 0 records after {elapsed:.0f}s — retrying in 10s..."
                     )

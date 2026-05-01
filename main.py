@@ -34,6 +34,7 @@ from config import (
     LLM_PROVIDER,
     MAX_PARALLEL,
     OPENAI_MODEL,
+    OPENROUTER_MODEL,
     OUTPUT_DIR,
     UNIVERSITIES,
 )
@@ -106,9 +107,25 @@ def build_llm():
             temperature=0.0,
         )
 
+    if provider == "openrouter":
+        api_key = os.getenv("OPENROUTER_API_KEY", "")
+        if not api_key:
+            raise ValueError(
+                "OPENROUTER_API_KEY is not set. "
+                "Add it to your .env file or set the environment variable."
+            )
+        from browser_use import ChatOpenAI  # OpenRouter is OpenAI-compatible
+
+        return ChatOpenAI(
+            model=OPENROUTER_MODEL,
+            api_key=api_key,
+            base_url="https://openrouter.ai/api/v1",
+            temperature=0.0,
+        )
+
     raise ValueError(
         f"Unknown LLM_PROVIDER '{provider}'. "
-        "Set LLM_PROVIDER to 'groq', 'anthropic', or 'openai' in .env."
+        "Set LLM_PROVIDER to 'groq', 'anthropic', 'openai', or 'openrouter' in .env."
     )
 
 
@@ -243,7 +260,7 @@ async def main() -> None:
     # Build LLM
     try:
         llm = build_llm()
-        _model_name = {"groq": GROQ_MODEL, "anthropic": ANTHROPIC_MODEL, "openai": OPENAI_MODEL}.get(LLM_PROVIDER, "unknown")
+        _model_name = {"groq": GROQ_MODEL, "anthropic": ANTHROPIC_MODEL, "openai": OPENAI_MODEL, "openrouter": OPENROUTER_MODEL}.get(LLM_PROVIDER, "unknown")
         logger.info(f"LLM provider : {LLM_PROVIDER}")
         logger.info(f"Model        : {_model_name}")
     except ValueError as exc:

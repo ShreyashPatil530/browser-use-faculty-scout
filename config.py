@@ -11,12 +11,12 @@ from pathlib import Path
 UNIVERSITIES: list[dict] = [
     {
         "name": "Stanford University",
-        "url": "https://www.cs.stanford.edu/people/faculty",  # www. avoids redirect
+        "url": "https://www.cs.stanford.edu/people/faculty",  
         "department": "Computer Science",
     },
     {
         "name": "Carnegie Mellon University",
-        "url": "https://www.cs.cmu.edu/directory/faculty",
+        "url": "https://www.cs.cmu.edu/directory",
         "department": "Computer Science",
     },
     {
@@ -35,8 +35,8 @@ UNIVERSITIES: list[dict] = [
 # ---------------------------------------------------------------------------
 # Delay / retry settings
 # ---------------------------------------------------------------------------
-DELAY_MIN: float = 2.0   # minimum seconds between requests
-DELAY_MAX: float = 5.0   # maximum seconds between requests
+DELAY_MIN: float = 0.0
+DELAY_MAX: float = 0.0
 MAX_RETRIES: int = 2      # retries per university on failure
 MAX_AGENT_STEPS: int = 12   # new arch: navigate+extract+done = ~3 steps, 12 is generous cap
 
