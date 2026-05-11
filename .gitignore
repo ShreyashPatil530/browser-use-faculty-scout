@@ -1,9 +1,9 @@
-# Environment variables (API keys, credentials)
+# ─── Secrets ──────────────────────────────────────────────────────────────────
 .env
 .env.local
 .env.*.local
 
-# Python
+# ─── Python ───────────────────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
@@ -11,6 +11,7 @@ __pycache__/
 .Python
 env/
 venv/
+.venv/
 ENV/
 build/
 develop-eggs/
@@ -31,30 +32,28 @@ share/python-wheels/
 *.egg
 MANIFEST
 
-# Testing
+# ─── Testing ──────────────────────────────────────────────────────────────────
 .pytest_cache/
 .coverage
 htmlcov/
 
-# IDE
+# ─── IDE / Editor ─────────────────────────────────────────────────────────────
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-.DS_Store
 
-# Logs
+# ─── OS ───────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ─── Logs ─────────────────────────────────────────────────────────────────────
 logs/
 *.log
-*.log.*
 
-# Project-specific
+# ─── Project output (generated, not source) ───────────────────────────────────
 screenshots/
 output/faculty_data.csv
 output/faculty_data.json
 progress.json
-
-# OS
-Thumbs.db
-.DS_Store

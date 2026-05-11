@@ -338,7 +338,7 @@ STRICT RULES:
                         f"[{uni_name}] Done — {len(self.collected_data)} records in {elapsed:.0f}s."
                     )
                     if CAPTURE_SCREENSHOTS:
-                        await self._save_screenshot(session, uni_name)
+                        await self._save_screenshot(uni_name)
                     break
 
                 if attempt < MAX_RETRIES:
@@ -372,14 +372,35 @@ STRICT RULES:
     # Screenshot helper
     # ------------------------------------------------------------------
 
-    async def _save_screenshot(self, session: BrowserSession, uni_name: str) -> None:
+    async def _save_screenshot(self, uni_name: str) -> None:
+        """Take a fresh screenshot using its own headless browser — independent of the agent session."""
+        from playwright.async_api import async_playwright
+
         try:
             dest_dir = Path(SCREENSHOTS_DIR) / uni_name.replace(" ", "_")
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / "final_state.png"
-            page = await session.get_current_page()
-            if page:
-                await page.screenshot(path=str(dest), full_page=True)
-                logger.info(f"Screenshot saved -> {dest}")
+
+            async with async_playwright() as pw:
+                # Try headless shell first; fall back to regular chromium if not installed
+                try:
+                    browser = await pw.chromium.launch(headless=True)
+                except Exception:
+                    browser = await pw.chromium.launch(
+                        headless=False,
+                        args=["--headless=new", "--no-sandbox", "--disable-dev-shm-usage"],
+                    )
+                try:
+                    page = await browser.new_page()
+                    await page.goto(
+                        self.university["url"],
+                        wait_until="domcontentloaded",
+                        timeout=20000,
+                    )
+                    await page.screenshot(path=str(dest), full_page=False)
+                    logger.info(f"Screenshot saved -> {dest}")
+                finally:
+                    await browser.close()
+
         except Exception as exc:
             logger.warning(f"Screenshot failed for {uni_name}: {exc}")

@@ -29,17 +29,36 @@ from models import FacultyData
 # ---------------------------------------------------------------------------
 
 def setup_logging() -> logging.Logger:
-    """Configure root logger with console + rotating file output."""
+    """
+    Configure the faculty_scout logger with a console handler and a file handler.
+
+    logging.basicConfig() is a no-op if any handler is already registered on the
+    root logger (browser-use sets one up first), so we add handlers directly to
+    our named logger instead of relying on basicConfig.
+    """
     LOGS_DIR.mkdir(exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    fmt = "%(asctime)s [%(levelname)-8s] %(name)s: %(message)s"
-    handlers: list[logging.Handler] = [
-        logging.StreamHandler(),
-        logging.FileHandler(LOGS_DIR / f"scout_{timestamp}.log", encoding="utf-8"),
-    ]
-    logging.basicConfig(level=logging.INFO, format=fmt, handlers=handlers)
-    return logging.getLogger("faculty_scout")
+    log = logging.getLogger("faculty_scout")
+    log.setLevel(logging.INFO)
+    log.propagate = False  # don't double-print via root logger
+
+    if not log.handlers:
+        fmt = logging.Formatter(
+            "%(asctime)s [%(levelname)-8s] %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        )
+        ch = logging.StreamHandler()
+        ch.setFormatter(fmt)
+        log.addHandler(ch)
+
+        fh = logging.FileHandler(
+            LOGS_DIR / f"scout_{timestamp}.log", encoding="utf-8"
+        )
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+
+    return log
 
 
 logger = setup_logging()
@@ -65,12 +84,18 @@ def load_progress() -> dict:
 
 
 def save_progress(progress: dict) -> None:
-    """Atomically write progress to disk via a temp file + rename."""
+    """Write progress to disk; atomic rename with direct-write fallback for Windows."""
     tmp = Path(str(PROGRESS_FILE) + ".tmp")
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(progress, f, indent=2, default=_json_default)
-        tmp.replace(PROGRESS_FILE)
+        try:
+            tmp.replace(PROGRESS_FILE)
+        except OSError:
+            # Windows: file locked by VSCode or parallel process — write directly
+            tmp.unlink(missing_ok=True)
+            with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+                json.dump(progress, f, indent=2, default=_json_default)
         n_done = len(progress.get("completed_universities", []))
         n_data = len(progress.get("data", []))
         logger.info(f"Progress saved — {n_done} universities done, {n_data} records.")
